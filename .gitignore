@@ -5,3 +5,5 @@ data/
 *.log
 preview/
 _архив/
+.DS_Store
+._*
