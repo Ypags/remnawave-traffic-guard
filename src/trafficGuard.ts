@@ -295,11 +295,13 @@ export class TrafficGuard {
 				...(notifyError && { notifyError }),
 			})
 
-			const title = isBlock ? '⛔️ Отключил' : `⚠️ Предупреждение ${strike}/${limit}`
-			const delivery = notifyError ? `❌ не доставлено: ${escapeHtml(notifyError.slice(0, 80))}` : '✉️ доставлено'
-			report.push(
-				`${title}: ${this.describeUser(user)} — ${formatGb(incrementBytes)} за ${candidate.windowMinutes} мин · ${delivery}`,
-			)
+			// Админу пишем только об отключениях: предупреждения остаются в журнале действий
+			if (isBlock) {
+				const delivery = notifyError ? `❌ не доставлено: ${escapeHtml(notifyError.slice(0, 80))}` : '✉️ доставлено'
+				report.push(
+					`⛔️ Отключил: ${this.describeUser(user)} — ${formatGb(incrementBytes)} за ${candidate.windowMinutes} мин · ${delivery}`,
+				)
+			}
 		}
 
 		this.store.persist()
