@@ -21,6 +21,8 @@ interface StateFileV1 {
 	users: Record<string, Sample[]>
 	/** Появилось вместе с предупреждениями; в старых файлах его нет. */
 	strikes?: Record<string, Strike>
+	/** Детектор ферм: о ком уже писали админу и когда был последний алерт по группе. */
+	farm?: { seen: Record<string, number>; alerts: Record<string, number> }
 }
 
 const EMPTY_STATE: StateFileV1 = { version: 1, users: {} }
@@ -84,6 +86,32 @@ export class StateStore {
 	pruneOldStrikes(maxAgeMs: number, now: number): void {
 		for (const [key, strike] of Object.entries(this.state.strikes ?? {})) {
 			if (now - strike.firstAt > maxAgeMs) delete this.state.strikes![key]
+		}
+	}
+
+	isFarmSeen(userId: number): boolean {
+		return this.state.farm?.seen[String(userId)] !== undefined
+	}
+
+	markFarmSeen(userId: number, now: number): void {
+		this.state.farm ??= { seen: {}, alerts: {} }
+		this.state.farm.seen[String(userId)] ??= now
+	}
+
+	getFarmAlertAt(groupKey: number): number | undefined {
+		return this.state.farm?.alerts[String(groupKey)]
+	}
+
+	setFarmAlertAt(groupKey: number, now: number): void {
+		this.state.farm ??= { seen: {}, alerts: {} }
+		this.state.farm.alerts[String(groupKey)] = now
+	}
+
+	/** Забывает отметки детектора ферм старше maxAgeMs. */
+	pruneFarm(maxAgeMs: number, now: number): void {
+		if (!this.state.farm) return
+		for (const bucket of [this.state.farm.seen, this.state.farm.alerts]) {
+			for (const [key, at] of Object.entries(bucket)) if (now - at > maxAgeMs) delete bucket[key]
 		}
 	}
 

@@ -2,6 +2,7 @@ import { appendActionLog } from './actionsLog.js'
 import type { Config } from './config.js'
 import { renderCard, type CardLevel } from './card.js'
 import { logger } from './logger.js'
+import { FARM_REASON_LABEL, findSuspects, groupSuspects, isTrialUser, type SuspectGroup } from './farmDetector.js'
 import { buildUserCaption } from './messages.js'
 import { RemnawaveClient, type RemnawaveHwidDevice, type RemnawaveUser } from './remnawaveClient.js'
 import { StateStore } from './stateStore.js'
@@ -87,6 +88,27 @@ const evaluateGrowth = (store: StateStore, userId: number, windowMs: number): Gr
 	return { kind: 'ok', incrementBytes: delta, windowMinutes: Math.round((latest.t - oldest.t) / 60_000) }
 }
 
+/**
+ * Прирост за последний час «как есть», даже если истории меньше часа (новые
+ * аккаунты фермы качают сразу). После перерыва в опросах — 0, как и в основном правиле.
+ */
+const recentIncrement = (store: StateStore, userId: number, windowMs: number): number => {
+	const samples = store.getSamples(userId)
+	if (samples.length < 2) return 0
+	const oldest = samples[0]!
+	const latest = samples[samples.length - 1]!
+	if (latest.t - oldest.t > windowMs * MAX_WINDOW_STRETCH) return 0
+	return Math.max(0, latest.b - oldest.b)
+}
+
+interface ActiveTraffic {
+	user: RemnawaveUser
+	incrementBytes: number
+}
+
+const FARM_ALERT_EVERY_MS = 60 * 60 * 1000 // по одной группе — не чаще раза в час
+const FARM_MEMORY_MS = 30 * 24 * 60 * 60 * 1000
+
 export class TrafficGuard {
 	private readonly client: RemnawaveClient
 	private readonly store: StateStore
@@ -119,6 +141,7 @@ export class TrafficGuard {
 	async runCycle(): Promise<void> {
 		const now = Date.now()
 		const candidates: Candidate[] = []
+		const activeTraffic = new Map<number, ActiveTraffic>()
 		let scannedActive = 0
 		let scannedTotal = 0
 
@@ -150,6 +173,11 @@ export class TrafficGuard {
 						continue
 					}
 
+					activeTraffic.set(user.id, {
+						user,
+						incrementBytes: recentIncrement(this.store, user.id, this.config.windowMs),
+					})
+
 					if (growth.kind === 'insufficient-history') continue
 
 					scannedActive++
@@ -171,25 +199,156 @@ export class TrafficGuard {
 			return // не трогаем state.persist() с частично собранными данными этого прогона
 		}
 
+		// Фермы — до обычных ступеней: отключённых детектором ступени уже не касаются
+		const farmDisabled = this.config.farmMode === 'off' ? new Set<number>() : await this.runFarmDetector(activeTraffic, now)
+		const ladder = candidates.filter((c) => !farmDisabled.has(c.user.id))
+
 		this.store.pruneStaleUsers(STALE_USER_MAX_AGE_MS, now)
 		this.store.pruneOldStrikes(this.config.strikeResetMs, now)
+		this.store.pruneFarm(FARM_MEMORY_MS, now)
 		this.store.persist()
 
 		logger.info('Прогон завершён', {
 			durationSec: Math.round((Date.now() - now) / 1000),
 			scannedTotal,
 			scannedActive,
-			candidates: candidates.length,
+			candidates: ladder.length,
+			farmDisabled: farmDisabled.size,
 		})
 
-		if (candidates.length === 0) return
+		if (ladder.length === 0) return
 
-		if (this.isCircuitBreakerTripped(candidates.length, scannedActive)) {
-			await this.handleCircuitBreaker(candidates, scannedActive)
+		if (this.isCircuitBreakerTripped(ladder.length, scannedActive)) {
+			await this.handleCircuitBreaker(ladder, scannedActive)
 			return
 		}
 
-		await this.handleCandidates(candidates, now)
+		await this.handleCandidates(ladder, now)
+	}
+
+	/**
+	 * Детектор ферм (см. farmDetector.ts). Смотрит только на активные пробники.
+	 * notify — пишет админу о новой группе и о группе, которая вместе качает
+	 * больше лимита; block — такую группу ещё и отключает целиком.
+	 * Возвращает id отключённых. Ошибка панели не мешает основной защите.
+	 */
+	private async runFarmDetector(active: Map<number, ActiveTraffic>, now: number): Promise<Set<number>> {
+		const disabled = new Set<number>()
+		let groups: SuspectGroup[]
+		try {
+			const devices = await this.client.getRecentHwidDevices(now - this.config.farmLookbackMs)
+			groups = groupSuspects(devices, findSuspects(devices, this.config.farmMinClones))
+		} catch (error) {
+			logger.warn('Детектор ферм: не удалось получить устройства, пропускаю этот проход', { error: String(error) })
+			return disabled
+		}
+
+		// В работу берём только активных пробников: платящих детектор не трогает никогда
+		const isTarget = (id: number): boolean => {
+			const a = active.get(id)
+			return !!a && isTrialUser(a.user.createdAt, a.user.expireAt, this.config.farmTrialMaxDays)
+		}
+		const live = groups
+			.map((g) => ({ group: g, members: g.userIds.filter(isTarget) }))
+			.filter((x) => x.members.length > 0)
+
+		const totalSuspects = live.reduce((sum, x) => sum + x.members.length, 0)
+		if (totalSuspects > this.config.farmMaxSuspects) {
+			// Похоже на ошибку признака (например, Happ сменил формат), а не на ферму
+			if (now - (this.store.getFarmAlertAt(0) ?? 0) >= FARM_ALERT_EVERY_MS) {
+				this.store.setFarmAlertAt(0, now)
+				await this.notifier.send(
+					'🛑 <b>Детектор ферм: предохранитель</b>\n\n' +
+						`Подозрительных среди активных пробников — <b>${totalSuspects}</b>, это больше ${this.config.farmMaxSuspects}. ` +
+						'Никого не трогаю: возможно, приложение поменяло формат данных. Проверь вручную.',
+				)
+			}
+			logger.error('Детектор ферм: предохранитель', { totalSuspects })
+			return disabled
+		}
+
+		for (const { group, members } of live) {
+			const totalBytes = members.reduce((sum, id) => sum + (active.get(id)?.incrementBytes ?? 0), 0)
+			const overLimit = totalBytes >= this.config.farmGroupLimitBytes
+			const hasNew = members.some((id) => !this.store.isFarmSeen(id))
+			const alertDue = now - (this.store.getFarmAlertAt(group.key) ?? 0) >= FARM_ALERT_EVERY_MS
+
+			if (overLimit && this.config.farmMode === 'block') {
+				const done: number[] = []
+				const failed: string[] = []
+				for (const id of members) {
+					try {
+						await this.client.disableUser(id)
+						done.push(id)
+						disabled.add(id)
+						this.store.clearStrike(id)
+						this.store.forgetUser(id)
+						const user = active.get(id)!.user
+						appendActionLog(this.config.actionsLogPath, {
+							t: new Date().toISOString(),
+							action: 'farm-disable',
+							userId: id,
+							username: user.username,
+							telegramId: user.telegramId,
+							incrementBytes: active.get(id)!.incrementBytes,
+							reason: [...(group.reasons.get(id) ?? [])].join('+'),
+						})
+					} catch (error) {
+						failed.push(`${id}: ${escapeHtml(String(error).slice(0, 80))}`)
+					}
+				}
+				logger.warn('Детектор ферм: группа отключена', { group: group.key, disabled: done.length, failed: failed.length })
+				await this.notifier.send(
+					this.describeFarm('🛑 <b>Отключил ферму</b>', group, members, totalBytes, active) +
+						(failed.length ? `\n\nНе удалось отключить:\n${failed.join('\n')}` : ''),
+				)
+			} else if ((overLimit && alertDue) || hasNew) {
+				const title = overLimit
+					? '⚠️ <b>Ферма качает больше лимита</b> · режим наблюдения, никого не отключил'
+					: '🕵️ <b>Похоже на ферму</b> · пока просто смотрю'
+				await this.notifier.send(this.describeFarm(title, group, members, totalBytes, active))
+				appendActionLog(this.config.actionsLogPath, {
+					t: new Date().toISOString(),
+					action: overLimit ? 'farm-over-limit' : 'farm-suspect',
+					reason: `группа ${group.key}: ${members.join(',')}`,
+					incrementBytes: totalBytes,
+				})
+			} else {
+				continue
+			}
+
+			this.store.setFarmAlertAt(group.key, now)
+			for (const id of members) this.store.markFarmSeen(id, now)
+		}
+
+		return disabled
+	}
+
+	private describeFarm(
+		title: string,
+		group: SuspectGroup,
+		members: number[],
+		totalBytes: number,
+		active: Map<number, ActiveTraffic>,
+	): string {
+		const reasons = new Set<string>()
+		for (const id of members) for (const r of group.reasons.get(id) ?? []) reasons.add(FARM_REASON_LABEL[r])
+		const pick = (f: (d: (typeof group.devices)[number]) => string | null): string =>
+			[...new Set(group.devices.map(f).filter((v): v is string => !!v))].slice(0, 3).map(escapeHtml).join(', ') || '—'
+
+		const lines = members
+			.slice(0, 20)
+			.map((id) => `• ${this.describeUser(active.get(id)!.user)} — ${formatGb(active.get(id)!.incrementBytes)}`)
+		const more = members.length > 20 ? `\n…и ещё ${members.length - 20}` : ''
+
+		return (
+			`${title}\n\n` +
+			`Аккаунтов: <b>${members.length}</b> (активные пробники) · вместе ${formatGb(totalBytes)} за час, лимит группы ${formatGb(this.config.farmGroupLimitBytes)}\n` +
+			`Признаки: ${[...reasons].join(', ')}\n` +
+			`Устройство: ${pick((d) => d.deviceModel)} · ${pick((d) => d.userAgent)}\n` +
+			`Адрес подписки: ${pick((d) => d.requestIp)}\n\n` +
+			`${lines.join('\n')}${more}`
+		)
 	}
 
 	private isCircuitBreakerTripped(candidatesCount: number, scannedActive: number): boolean {

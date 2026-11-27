@@ -22,6 +22,11 @@ const envNumber = (name: string, fallback: number): number => {
 	return parsed
 }
 
+const parseFarmMode = (raw: string): Config['farmMode'] => {
+	if (raw === 'off' || raw === 'notify' || raw === 'block') return raw
+	throw new Error(`FARM_DETECTOR должен быть off, notify или block, получено: ${raw}`)
+}
+
 export interface Config {
 	/** Базовый URL панели Remnawave, например https://panel.example.com */
 	remnawaveUrl: string
@@ -61,6 +66,19 @@ export interface Config {
 	/** chat_id администратора/группы, куда слать алерты. */
 	telegramChatId?: string
 
+	/** Детектор ферм: off — выключен, notify — только сообщения админу, block — отключать группу. */
+	farmMode: 'off' | 'notify' | 'block'
+	/** Пробник — подписка от создания не длиннее стольких дней. Детектор смотрит только на них. */
+	farmTrialMaxDays: number
+	/** Сколько одинаковых устройств за сутки с одного адреса считать клонами. */
+	farmMinClones: number
+	/** Порог трафика всей группы за окно, в байтах. */
+	farmGroupLimitBytes: number
+	/** За сколько дней смотреть новые устройства. */
+	farmLookbackMs: number
+	/** Предохранитель: больше стольких подозрительных среди активных — ничего не делаем, только алерт. */
+	farmMaxSuspects: number
+
 	/** Куда сохранять историю окна (переживает рестарт). */
 	stateFilePath: string
 	/** Куда писать аудит-лог действий (JSON Lines). */
@@ -95,6 +113,13 @@ export const loadConfig = (): Config => {
 
 		telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || undefined,
 		telegramChatId: process.env.TELEGRAM_CHAT_ID || undefined,
+
+		farmMode: parseFarmMode(optionalEnv('FARM_DETECTOR', 'notify')),
+		farmTrialMaxDays: envNumber('FARM_TRIAL_MAX_DAYS', 10),
+		farmMinClones: envNumber('FARM_MIN_CLONES', 3),
+		farmGroupLimitBytes: envNumber('FARM_GROUP_LIMIT_GB', trafficLimitGb) * 1024 * 1024 * 1024,
+		farmLookbackMs: envNumber('FARM_LOOKBACK_DAYS', 11) * 24 * 60 * 60 * 1000,
+		farmMaxSuspects: envNumber('FARM_MAX_SUSPECTS', 40),
 
 		stateFilePath: optionalEnv('STATE_FILE_PATH', './data/state.json'),
 		actionsLogPath: optionalEnv('ACTIONS_LOG_PATH', './data/actions.jsonl'),

@@ -25,6 +25,8 @@ export interface RemnawaveUser {
 	status: RemnawaveUserStatus
 	telegramId: number | null
 	trafficLimitBytes: number
+	createdAt?: string
+	expireAt?: string
 	userTraffic: {
 		usedTrafficBytes: number
 		lifetimeUsedTrafficBytes: number
@@ -38,6 +40,18 @@ export interface RemnawaveNode {
 	uuid: string
 	name: string
 	countryCode: string
+}
+
+/** Запись из общего списка устройств GET /api/hwid/devices (новые сверху). */
+export interface HwidDeviceRecord {
+	hwid: string
+	userId: number
+	platform: string | null
+	osVersion: string | null
+	deviceModel: string | null
+	userAgent: string | null
+	requestIp: string | null
+	createdAt: string
 }
 
 export interface RemnawaveHwidDevice {
@@ -170,6 +184,30 @@ export class RemnawaveClient {
 	async getNodes(): Promise<RemnawaveNode[]> {
 		const data = await this.request<{ response: RemnawaveNode[] }>('/api/nodes')
 		return data.response
+	}
+
+	/**
+	 * Все устройства, появившиеся не раньше sinceMs. Панель отдаёт их от новых к
+	 * старым (проверено на 3.4.11); останавливаемся, когда целая страница старше
+	 * sinceMs, — так небольшой сбой порядка ничего не теряет. Неделя ≈ 3 запроса.
+	 */
+	async getRecentHwidDevices(sinceMs: number, pageSize = 500): Promise<HwidDeviceRecord[]> {
+		const out: HwidDeviceRecord[] = []
+		for (let start = 0; start < 500_000; start += pageSize) {
+			const data = await this.request<{ response: { total: number; devices: HwidDeviceRecord[] } }>(
+				`/api/hwid/devices?start=${start}&size=${pageSize}`,
+			)
+			const page = data.response.devices
+			let fresh = 0
+			for (const d of page) {
+				if (Date.parse(d.createdAt) >= sinceMs) {
+					out.push(d)
+					fresh++
+				}
+			}
+			if (fresh === 0 || page.length < pageSize || start + pageSize >= data.response.total) break
+		}
+		return out
 	}
 
 	/** GET /api/hwid/devices/{userId} — устройства пользователя для карточки. */
