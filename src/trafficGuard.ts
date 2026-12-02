@@ -15,6 +15,16 @@ const formatGb = (bytes: number): string => `${(bytes / (1024 * 1024 * 1024)).to
 
 const escapeHtml = (s: string): string => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
+/** Понятный текст вместо сырой ошибки Telegram в отчёте админу (в журнале остаётся полная ошибка). */
+export const describeNotifyError = (error: string): string => {
+	const e = error.toLowerCase()
+	if (e.includes('bot was blocked by the user')) return '🚫 пользователь заблокировал бота'
+	if (e.includes('user is deactivated')) return '🚫 аккаунт Telegram удалён'
+	if (e.includes('chat not found')) return '🚫 пользователь не запускал бота'
+	if (e.includes('нет telegramid')) return '🚫 нет Telegram'
+	return `❌ не доставлено: ${escapeHtml(error.slice(0, 80))}`
+}
+
 const COUNTRY_NAMES: Record<string, string> = {
 	DE: 'Германия',
 	NL: 'Нидерланды',
@@ -456,7 +466,7 @@ export class TrafficGuard {
 
 			// Админу пишем только об отключениях: предупреждения остаются в журнале действий
 			if (isBlock) {
-				const delivery = notifyError ? `❌ не доставлено: ${escapeHtml(notifyError.slice(0, 80))}` : '✉️ доставлено'
+				const delivery = notifyError ? describeNotifyError(notifyError) : '✉️ доставлено'
 				report.push(
 					`⛔️ Отключил: ${this.describeUser(user)} — ${formatGb(incrementBytes)} за ${candidate.windowMinutes} мин · ${delivery}`,
 				)
