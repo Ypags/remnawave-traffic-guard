@@ -7,6 +7,7 @@ import { buildUserCaption } from './messages.js'
 import { RemnawaveClient, type RemnawaveHwidDevice, type RemnawaveUser } from './remnawaveClient.js'
 import { StateStore } from './stateStore.js'
 import { TelegramNotifier } from './telegramNotifier.js'
+import { trialAction, type TrialAction } from './trialRule.js'
 
 const MAX_WINDOW_STRETCH = 1.25 // окно 60 мин можно растянуть максимум до 75 мин
 const STALE_USER_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000 // не видели в выгрузке 7 дней — забываем историю
@@ -66,6 +67,8 @@ interface Candidate {
 	windowMinutes: number
 	/** Последняя точка: с неё начинаем новый час после предупреждения. */
 	latestBytes: number
+	/** ladder — обычная лестница предупреждений; trial-* — правило пробников (отключение сразу). */
+	kind: 'ladder' | TrialAction
 }
 
 /** Результат расчёта прироста трафика пользователя за окно. */
@@ -110,6 +113,15 @@ const recentIncrement = (store: StateStore, userId: number, windowMs: number): n
 	if (latest.t - oldest.t > windowMs * MAX_WINDOW_STRETCH) return 0
 	return Math.max(0, latest.b - oldest.b)
 }
+
+/** За сколько минут набран recentIncrement (длина истории в окне). */
+const recentMinutes = (store: StateStore, userId: number): number => {
+	const samples = store.getSamples(userId)
+	if (samples.length < 2) return 0
+	return Math.max(1, Math.round((samples[samples.length - 1]!.t - samples[0]!.t) / 60_000))
+}
+
+const TRIAL_BLOCKED_MEMORY_MS = 30 * 24 * 60 * 60 * 1000
 
 interface ActiveTraffic {
 	user: RemnawaveUser
@@ -183,14 +195,31 @@ export class TrafficGuard {
 						continue
 					}
 
-					activeTraffic.set(user.id, {
-						user,
-						incrementBytes: recentIncrement(this.store, user.id, this.config.windowMs),
-					})
+					const recent = recentIncrement(this.store, user.id, this.config.windowMs)
+					activeTraffic.set(user.id, { user, incrementBytes: recent })
+
+					if (growth.kind !== 'insufficient-history') scannedActive++
+
+					// Пробники: потолок на весь пробник и час без предупреждений. Часовой прирост
+					// берём и по неполной истории: ферма начинает качать сразу после регистрации.
+					const trial = trialAction(
+						{ createdAt: user.createdAt, expireAt: user.expireAt, lifetimeBytes: bytes },
+						recent,
+						this.config,
+						this.store.isTrialReleased(user.id),
+					)
+					if (trial) {
+						candidates.push({
+							user,
+							incrementBytes: trial === 'trial-cap' ? bytes : recent,
+							windowMinutes: recentMinutes(this.store, user.id),
+							latestBytes: bytes,
+							kind: trial,
+						})
+						continue
+					}
 
 					if (growth.kind === 'insufficient-history') continue
-
-					scannedActive++
 
 					if (growth.incrementBytes >= this.config.trafficLimitBytes) {
 						candidates.push({
@@ -198,6 +227,7 @@ export class TrafficGuard {
 							incrementBytes: growth.incrementBytes,
 							windowMinutes: growth.windowMinutes,
 							latestBytes: bytes,
+							kind: 'ladder',
 						})
 					}
 				}
@@ -216,6 +246,7 @@ export class TrafficGuard {
 		this.store.pruneStaleUsers(STALE_USER_MAX_AGE_MS, now)
 		this.store.pruneOldStrikes(this.config.strikeResetMs, now)
 		this.store.pruneFarm(FARM_MEMORY_MS, now)
+		this.store.pruneTrialBlocked(TRIAL_BLOCKED_MEMORY_MS, now)
 		this.store.persist()
 
 		logger.info('Прогон завершён', {
@@ -223,6 +254,7 @@ export class TrafficGuard {
 			scannedTotal,
 			scannedActive,
 			candidates: ladder.length,
+			trialCandidates: ladder.filter((c) => c.kind !== 'ladder').length,
 			farmDisabled: farmDisabled.size,
 		})
 
@@ -417,7 +449,8 @@ export class TrafficGuard {
 			const isFresh = prev !== undefined && now - prev.firstAt <= this.config.strikeResetMs
 			const strike = (isFresh ? prev.count : 0) + 1
 			const firstAt = isFresh ? prev.firstAt : now
-			const isBlock = strike > limit
+			const isTrial = candidate.kind !== 'ladder'
+			const isBlock = isTrial || strike > limit
 
 			if (isBlock) {
 				try {
@@ -433,6 +466,8 @@ export class TrafficGuard {
 				}
 				// После ручного включения поддержкой человек начинает с чистого листа
 				this.store.clearStrike(user.id)
+				// Пробник, которого поддержка включит обратно, правило пробников больше не трогает
+				if (isTrial) this.store.markTrialBlocked(user.id, now)
 			} else {
 				this.store.setStrike(user.id, { count: strike, firstAt, lastAt: now })
 			}
@@ -450,12 +485,13 @@ export class TrafficGuard {
 				incrementGb: formatGb(incrementBytes),
 				notifyError,
 			}
-			if (isBlock) logger.warn('Пользователь отключён после предупреждений', logFields)
+			if (isTrial) logger.warn(`Пробник отключён по правилу пробников (${candidate.kind})`, logFields)
+			else if (isBlock) logger.warn('Пользователь отключён после предупреждений', logFields)
 			else logger.warn(`Предупреждение ${strike} из ${limit} за превышение трафика`, logFields)
 
 			appendActionLog(this.config.actionsLogPath, {
 				t: new Date().toISOString(),
-				action: isBlock ? 'disable' : 'warning',
+				action: candidate.kind === 'trial-cap' ? 'trial-cap-disable' : candidate.kind === 'trial-hour' ? 'trial-hour-disable' : isBlock ? 'disable' : 'warning',
 				userId: user.id,
 				username: user.username,
 				telegramId: user.telegramId,
@@ -467,9 +503,13 @@ export class TrafficGuard {
 			// Админу пишем только об отключениях: предупреждения остаются в журнале действий
 			if (isBlock) {
 				const delivery = notifyError ? describeNotifyError(notifyError) : '✉️ доставлено'
-				report.push(
-					`⛔️ Отключил: ${this.describeUser(user)} — ${formatGb(incrementBytes)} за ${candidate.windowMinutes} мин · ${delivery}`,
-				)
+				const what =
+					candidate.kind === 'trial-cap'
+						? `пробник, ${formatGb(incrementBytes)} за пробный период (потолок ${formatGb(this.config.trialCapBytes)})`
+						: candidate.kind === 'trial-hour'
+							? `пробник, ${formatGb(incrementBytes)} за ${candidate.windowMinutes} мин — без предупреждений`
+							: `${formatGb(incrementBytes)} за ${candidate.windowMinutes} мин`
+				report.push(`⛔️ Отключил: ${this.describeUser(user)} — ${what} · ${delivery}`)
 			}
 		}
 
@@ -492,16 +532,28 @@ export class TrafficGuard {
 			const nodeUuid = user.userTraffic.lastConnectedNodeUuid
 			const server = (nodeUuid && nodeNames.get(nodeUuid)) || '—'
 			const devices = await this.loadDevices(user.id)
+			const isCap = candidate.kind === 'trial-cap'
+			const trial = candidate.kind === 'ladder' ? undefined : candidate.kind
 			const common = {
 				level,
 				step: strike,
 				totalWarnings: this.config.warningsBeforeBlock,
 				usedBytes: candidate.incrementBytes,
-				limitBytes: this.config.trafficLimitBytes,
+				limitBytes: isCap ? this.config.trialCapBytes : this.config.trafficLimitBytes,
 				windowMinutes: candidate.windowMinutes,
 			}
-			const png = renderCard({ ...common, server, devices, at: new Date() })
-			const caption = buildUserCaption({ ...common, strikeResetDays: this.config.strikeResetDays, resetAt })
+			const png = renderCard({
+				...common,
+				server,
+				devices,
+				at: new Date(),
+				...(trial && { badge: 'Пробный период' }),
+				...(isCap && {
+					subtitle: 'скачано через VPN за пробный период',
+					limitLabel: `лимит пробника ${Math.round(this.config.trialCapBytes / 1024 ** 3)} ГБ`,
+				}),
+			})
+			const caption = buildUserCaption({ ...common, strikeResetDays: this.config.strikeResetDays, resetAt, trial })
 			const button = level === 'blocked' ? { text: 'Написать в поддержку', url: this.config.supportUrl } : undefined
 			const error = await this.notifier.sendPhoto(user.telegramId, png, caption, button)
 			return error ?? undefined

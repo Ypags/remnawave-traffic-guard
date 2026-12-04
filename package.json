@@ -11,7 +11,8 @@
 		"dev": "tsc --watch & node --watch dist/index.js",
 		"unblock": "node dist/tools/unblockUser.js",
 		"preview": "node dist/tools/previewCards.js",
-		"farm-report": "node dist/tools/farmReport.js"
+		"farm-report": "node dist/tools/farmReport.js",
+		"test": "tsc && node --test test/*.test.mjs"
 	},
 	"engines": {
 		"node": ">=20.0.0"

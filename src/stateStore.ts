@@ -23,6 +23,8 @@ interface StateFileV1 {
 	strikes?: Record<string, Strike>
 	/** Детектор ферм: о ком уже писали админу и когда был последний алерт по группе. */
 	farm?: { seen: Record<string, number>; alerts: Record<string, number> }
+	/** Пробники, отключённые правилом пробников: id → когда. Снова активен — значит, включила поддержка. */
+	trialBlocked?: Record<string, number>
 }
 
 const EMPTY_STATE: StateFileV1 = { version: 1, users: {} }
@@ -112,6 +114,22 @@ export class StateStore {
 		if (!this.state.farm) return
 		for (const bucket of [this.state.farm.seen, this.state.farm.alerts]) {
 			for (const [key, at] of Object.entries(bucket)) if (now - at > maxAgeMs) delete bucket[key]
+		}
+	}
+
+	markTrialBlocked(userId: number, now: number): void {
+		this.state.trialBlocked ??= {}
+		this.state.trialBlocked[String(userId)] = now
+	}
+
+	/** Был отключён правилом пробников. Раз он снова в выгрузке активных — его включили вручную. */
+	isTrialReleased(userId: number): boolean {
+		return this.state.trialBlocked?.[String(userId)] !== undefined
+	}
+
+	pruneTrialBlocked(maxAgeMs: number, now: number): void {
+		for (const [key, at] of Object.entries(this.state.trialBlocked ?? {})) {
+			if (now - at > maxAgeMs) delete this.state.trialBlocked![key]
 		}
 	}
 

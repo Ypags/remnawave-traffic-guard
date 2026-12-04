@@ -55,6 +55,12 @@ export interface CardData {
 	server: string
 	devices: string
 	at: Date
+	/** Подпись под цифрой; по умолчанию «скачано через VPN за N минут». */
+	subtitle?: string
+	/** Подпись у отметки лимита; по умолчанию «лимит N ГБ в час». */
+	limitLabel?: string
+	/** Текст плашки справа вместо обычного для уровня. */
+	badge?: string
 }
 
 const GB = 1024 * 1024 * 1024
@@ -110,7 +116,7 @@ export const buildCardSvg = (data: CardData): string => {
 	const accent = style.accent
 
 	// Шапка: название и плашка уровня справа
-	const badgeText = style.badge(data.step, data.totalWarnings)
+	const badgeText = data.badge ?? style.badge(data.step, data.totalWarnings)
 	const badgeSize = 34
 	const badgeW = textWidth(badgeText, badgeSize, 600) + 64
 	const badgeH = 68
@@ -157,12 +163,12 @@ export const buildCardSvg = (data: CardData): string => {
 	${text(badgeX + badgeW / 2, badgeY + 46, badgeText, badgeSize, 600, accent, 'middle')}
 
 	${text(PAD - 6, 322, `${formatGbShort(data.usedBytes)} ГБ`, 190, 800, COLORS.text, 'start', -5)}
-	${text(PAD, 394, `скачано через VPN за ${data.windowMinutes} минут`, 44, 500, COLORS.soft)}
+	${text(PAD, 394, data.subtitle ?? `скачано через VPN за ${data.windowMinutes} минут`, 44, 500, COLORS.soft)}
 
 	<rect x="${barX}" y="${barY}" width="${barW}" height="${barH}" rx="${barH / 2}" fill="${COLORS.track}"/>
 	<rect x="${barX}" y="${barY}" width="${fillW}" height="${barH}" rx="${barH / 2}" fill="url(#bar)"/>
 	<rect x="${limitX - 3}" y="${barY - 16}" width="6" height="${barH + 32}" rx="3" fill="${COLORS.text}"/>
-	${text(limitX, barY + barH + 66, `лимит ${limitGb} ГБ в час`, 32, 500, COLORS.text, 'middle')}
+	${text(limitX, barY + barH + 66, data.limitLabel ?? `лимит ${limitGb} ГБ в час`, 32, 500, COLORS.text, 'middle')}
 
 	${text(PAD, barY + barH + 66, `+${formatGbShort(overBytes)} ГБ сверх лимита · ${percent}%`, 34, 600, accent)}
 

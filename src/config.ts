@@ -79,6 +79,13 @@ export interface Config {
 	/** Предохранитель: больше стольких подозрительных среди активных — ничего не делаем, только алерт. */
 	farmMaxSuspects: number
 
+	/** Пробник для правила пробников — подписка от создания не длиннее стольких дней. */
+	trialMaxDays: number
+	/** Потолок трафика на весь пробник, в байтах; 0 — выключен. */
+	trialCapBytes: number
+	/** Пробник превысил часовой лимит — отключать сразу, без предупреждений. */
+	trialInstantBlock: boolean
+
 	/** Куда сохранять историю окна (переживает рестарт). */
 	stateFilePath: string
 	/** Куда писать аудит-лог действий (JSON Lines). */
@@ -120,6 +127,10 @@ export const loadConfig = (): Config => {
 		farmGroupLimitBytes: envNumber('FARM_GROUP_LIMIT_GB', trafficLimitGb) * 1024 * 1024 * 1024,
 		farmLookbackMs: envNumber('FARM_LOOKBACK_DAYS', 11) * 24 * 60 * 60 * 1000,
 		farmMaxSuspects: envNumber('FARM_MAX_SUSPECTS', 40),
+
+		trialMaxDays: envNumber('TRIAL_MAX_DAYS', envNumber('FARM_TRIAL_MAX_DAYS', 10)),
+		trialCapBytes: envNumber('TRIAL_CAP_GB', 100) * 1024 * 1024 * 1024,
+		trialInstantBlock: envNumber('TRIAL_INSTANT_BLOCK', 1) !== 0,
 
 		stateFilePath: optionalEnv('STATE_FILE_PATH', './data/state.json'),
 		actionsLogPath: optionalEnv('ACTIONS_LOG_PATH', './data/actions.jsonl'),

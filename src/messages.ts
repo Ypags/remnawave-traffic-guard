@@ -16,13 +16,42 @@ export interface MessageData {
 	strikeResetDays: number
 	/** Когда счётчик обнулится (через strikeResetDays после первого предупреждения). */
 	resetAt: Date
+	/** Отключение по правилу пробников: потолок на весь пробник или час без предупреждений. */
+	trial?: 'trial-cap' | 'trial-hour'
 }
+
+const NOT_A_BOT = 'Если вы не бот и достигли лимита случайно — напишите в поддержку, мы вам поможем.'
 
 const GB = 1024 * 1024 * 1024
 
 export const buildUserCaption = (d: MessageData): string => {
 	const used = `<b>${formatGbShort(d.usedBytes)} ГБ</b>`
 	const limit = `${Math.round(d.limitBytes / GB)} ГБ в час`
+
+	if (d.trial === 'trial-cap') {
+		return [
+			'⛔️ <b>Пробный трафик закончился</b>',
+			'',
+			`За пробный период через VPN прошло ${used}, а на пробнике можно ${Math.round(d.limitBytes / GB)} ГБ. Пробный доступ приостановлен.`,
+			'',
+			'Чтобы пользоваться VPN дальше, оформите подписку в боте — у подписки такого ограничения нет.',
+			'',
+			NOT_A_BOT,
+		].join('\n')
+	}
+
+	if (d.trial === 'trial-hour') {
+		return [
+			'⛔️ <b>Пробный доступ приостановлен</b>',
+			'',
+			`За ${d.windowMinutes} минут через VPN прошло ${used} при лимите ${limit}. ` +
+				'На пробном периоде предупреждений нет: так мы защищаемся от ботов, которые гоняют трафик и ломают серверы для всех.',
+			'',
+			'Чтобы пользоваться VPN дальше, оформите подписку в боте.',
+			'',
+			NOT_A_BOT,
+		].join('\n')
+	}
 
 	const resetDate = d.resetAt.toLocaleDateString('ru-RU', { timeZone: 'Europe/Moscow', day: 'numeric', month: 'long' })
 	const resetNote = `<i>Счётчик предупреждений обнулится ${resetDate} — через ${d.strikeResetDays} дней после первого.</i>`
