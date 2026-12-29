@@ -40,6 +40,10 @@ export interface Config {
 
 	/** Порог трафика за окно, в байтах (считается из TRAFFIC_LIMIT_GB). */
 	trafficLimitBytes: number
+	/** До скольких устройств в подписке действует обычный лимит. */
+	devicesIncluded: number
+	/** Прибавка к лимиту за каждое устройство сверх этого, в байтах; 0 — у всех один лимит. */
+	extraDeviceBytes: number
 	/** Размер скользящего окна в миллисекундах (считается из WINDOW_MINUTES). */
 	windowMs: number
 	/** Период опроса панели, мс (считается из POLL_INTERVAL_SECONDS). */
@@ -102,6 +106,8 @@ export const loadConfig = (): Config => {
 		requestTimeoutMs: envNumber('REQUEST_TIMEOUT_MS', 15_000),
 
 		trafficLimitBytes: trafficLimitGb * 1024 * 1024 * 1024,
+		devicesIncluded: envNumber('DEVICES_INCLUDED', 5),
+		extraDeviceBytes: envNumber('EXTRA_DEVICE_GB', 10) * 1024 * 1024 * 1024,
 		windowMs: windowMinutes * 60_000,
 		pollIntervalMs: pollIntervalSeconds * 1_000,
 		pageSize: envNumber('PAGE_SIZE', 1000),

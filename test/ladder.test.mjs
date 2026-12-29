@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TrafficGuard } from '../dist/trafficGuard.js'
 import { loadConfig } from '../dist/config.js'
+import { hourLimitBytes } from '../dist/hourLimit.js'
 
 const GB = 1024 ** 3
 const STEP = 5 * 60_000
@@ -108,4 +109,28 @@ test('ферма: пока не качает — молчим, вместе бо
 	const loud = await simulate({ users, devices, hours: 1.5, rate: () => 20 })
 	assert.equal(loud.admin.length, 1)
 	assert.match(loud.admin[0], /Ферма качает больше лимита/)
+})
+
+test('лимит по числу устройств: до 5 — 50 ГБ, 7 — 70, 10 — 100, 0 в настройке — у всех 50', () => {
+	const cfg = { trafficLimitBytes: 50 * GB, devicesIncluded: 5, extraDeviceBytes: 10 * GB }
+	for (const [devices, gb] of [[null, 50], [undefined, 50], [0, 50], [1, 50], [4, 50], [5, 50], [7, 70], [10, 100]]) {
+		assert.equal(hourLimitBytes(devices, cfg), gb * GB, `устройств: ${devices}`)
+		assert.equal(hourLimitBytes(devices, { ...cfg, extraDeviceBytes: 0 }), 50 * GB)
+	}
+})
+
+test('60 ГБ/ч: обычному предупреждение, с 7 и 10 устройствами — тихо; 80 ГБ/ч: семи пишем про 70 ГБ', async () => {
+	const users = [paid(1), { ...paid(2), hwidDeviceLimit: 7 }, { ...paid(3), hwidDeviceLimit: 10 }]
+	const calm = await simulate({ users, hours: 1.05, rate: () => 60 })
+	assert.deepEqual(calm.events.map((e) => e.id), [1])
+	assert.match(calm.events[0].caption, /50 ГБ в час/)
+	const busy = await simulate({ users: users.slice(1), hours: 1.05, rate: () => 80 })
+	assert.deepEqual(busy.events.map((e) => e.id), [2])
+	assert.match(busy.events[0].caption, /70 ГБ в час/)
+})
+
+test('пробнику число устройств лимит не поднимает', async () => {
+	const { events } = await simulate({ users: [{ ...trial(1), hwidDeviceLimit: 10 }], hours: 1.2, rate: () => 60 })
+	assert.ok(events.some((e) => e.what === 'disable'))
+	assert.match(events.find((e) => e.what === 'msg').caption, /50 ГБ в час/)
 })

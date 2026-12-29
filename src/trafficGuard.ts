@@ -1,6 +1,7 @@
 import { appendActionLog } from './actionsLog.js'
 import type { Config } from './config.js'
 import { renderCard, type CardLevel } from './card.js'
+import { hourLimitBytes } from './hourLimit.js'
 import { logger } from './logger.js'
 import { FARM_REASON_LABEL, findSuspects, groupSuspects, isTrialUser, type SuspectGroup } from './farmDetector.js'
 import { buildUserCaption } from './messages.js'
@@ -211,7 +212,7 @@ export class TrafficGuard {
 
 					if (growth.kind === 'insufficient-history') continue
 
-					if (growth.incrementBytes >= this.config.trafficLimitBytes) {
+					if (growth.incrementBytes >= hourLimitBytes(user.hwidDeviceLimit, this.config)) {
 						candidates.push({
 							user,
 							incrementBytes: growth.incrementBytes,
@@ -502,7 +503,11 @@ export class TrafficGuard {
 				step: strike,
 				totalWarnings: this.config.warningsBeforeBlock,
 				usedBytes: candidate.incrementBytes,
-				limitBytes: isCap ? this.config.trialCapBytes : this.config.trafficLimitBytes,
+				limitBytes: isCap
+					? this.config.trialCapBytes
+					: trial
+						? this.config.trafficLimitBytes
+						: hourLimitBytes(user.hwidDeviceLimit, this.config),
 				windowMinutes: candidate.windowMinutes,
 			}
 			const png = renderCard({

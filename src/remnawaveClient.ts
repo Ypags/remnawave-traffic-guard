@@ -25,6 +25,8 @@ export interface RemnawaveUser {
 	status: RemnawaveUserStatus
 	telegramId: number | null
 	trafficLimitBytes: number
+	/** Сколько устройств в подписке; null — по умолчанию из настроек панели. */
+	hwidDeviceLimit?: number | null
 	createdAt?: string
 	expireAt?: string
 	userTraffic: {
