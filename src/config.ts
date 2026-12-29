@@ -58,8 +58,6 @@ export interface Config {
 
 	/** Предохранитель: абсолютное количество кандидатов на отключение за проход. */
 	circuitBreakerMaxUsers: number
-	/** Предохранитель: доля (%) кандидатов от числа просканированных активных пользователей. */
-	circuitBreakerMaxPercent: number
 
 	/** Токен основного бота: им шлём карточки пользователям и алерты админу. */
 	telegramBotToken?: string
@@ -68,8 +66,6 @@ export interface Config {
 
 	/** Детектор ферм: off — выключен, notify — только сообщения админу, block — отключать группу. */
 	farmMode: 'off' | 'notify' | 'block'
-	/** Пробник — подписка от создания не длиннее стольких дней. Детектор смотрит только на них. */
-	farmTrialMaxDays: number
 	/** Сколько одинаковых устройств за сутки с одного адреса считать клонами. */
 	farmMinClones: number
 	/** Порог трафика всей группы за окно, в байтах. */
@@ -79,7 +75,7 @@ export interface Config {
 	/** Предохранитель: больше стольких подозрительных среди активных — ничего не делаем, только алерт. */
 	farmMaxSuspects: number
 
-	/** Пробник для правила пробников — подписка от создания не длиннее стольких дней. */
+	/** Пробник — подписка от создания не длиннее стольких дней (и для правила пробников, и для детектора ферм). */
 	trialMaxDays: number
 	/** Потолок трафика на весь пробник, в байтах; 0 — выключен. */
 	trialCapBytes: number
@@ -116,19 +112,17 @@ export const loadConfig = (): Config => {
 		supportUrl: optionalEnv('SUPPORT_URL', 'https://t.me/GraniVPNSupport'),
 
 		circuitBreakerMaxUsers: envNumber('CIRCUIT_BREAKER_MAX_USERS', 5),
-		circuitBreakerMaxPercent: envNumber('CIRCUIT_BREAKER_MAX_PERCENT', 10),
 
 		telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || undefined,
 		telegramChatId: process.env.TELEGRAM_CHAT_ID || undefined,
 
 		farmMode: parseFarmMode(optionalEnv('FARM_DETECTOR', 'notify')),
-		farmTrialMaxDays: envNumber('FARM_TRIAL_MAX_DAYS', 10),
 		farmMinClones: envNumber('FARM_MIN_CLONES', 3),
 		farmGroupLimitBytes: envNumber('FARM_GROUP_LIMIT_GB', trafficLimitGb) * 1024 * 1024 * 1024,
 		farmLookbackMs: envNumber('FARM_LOOKBACK_DAYS', 11) * 24 * 60 * 60 * 1000,
 		farmMaxSuspects: envNumber('FARM_MAX_SUSPECTS', 40),
 
-		trialMaxDays: envNumber('TRIAL_MAX_DAYS', envNumber('FARM_TRIAL_MAX_DAYS', 10)),
+		trialMaxDays: envNumber('TRIAL_MAX_DAYS', 10),
 		trialCapBytes: envNumber('TRIAL_CAP_GB', 100) * 1024 * 1024 * 1024,
 		trialInstantBlock: envNumber('TRIAL_INSTANT_BLOCK', 1) !== 0,
 

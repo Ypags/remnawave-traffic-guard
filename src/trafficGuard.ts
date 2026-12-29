@@ -16,16 +16,6 @@ const formatGb = (bytes: number): string => `${(bytes / (1024 * 1024 * 1024)).to
 
 const escapeHtml = (s: string): string => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
-/** Понятный текст вместо сырой ошибки Telegram в отчёте админу (в журнале остаётся полная ошибка). */
-export const describeNotifyError = (error: string): string => {
-	const e = error.toLowerCase()
-	if (e.includes('bot was blocked by the user')) return '🚫 пользователь заблокировал бота'
-	if (e.includes('user is deactivated')) return '🚫 аккаунт Telegram удалён'
-	if (e.includes('chat not found')) return '🚫 пользователь не запускал бота'
-	if (e.includes('нет telegramid')) return '🚫 нет Telegram'
-	return `❌ не доставлено: ${escapeHtml(error.slice(0, 80))}`
-}
-
 const COUNTRY_NAMES: Record<string, string> = {
 	DE: 'Германия',
 	NL: 'Нидерланды',
@@ -260,7 +250,7 @@ export class TrafficGuard {
 
 		if (ladder.length === 0) return
 
-		if (this.isCircuitBreakerTripped(ladder.length, scannedActive)) {
+		if (ladder.length > this.config.circuitBreakerMaxUsers) {
 			await this.handleCircuitBreaker(ladder, scannedActive)
 			return
 		}
@@ -270,8 +260,8 @@ export class TrafficGuard {
 
 	/**
 	 * Детектор ферм (см. farmDetector.ts). Смотрит только на активные пробники.
-	 * notify — пишет админу о новой группе и о группе, которая вместе качает
-	 * больше лимита; block — такую группу ещё и отключает целиком.
+	 * notify — пишет админу только о группе, которая вместе качает больше лимита;
+	 * block — такую группу отключает целиком.
 	 * Возвращает id отключённых. Ошибка панели не мешает основной защите.
 	 */
 	private async runFarmDetector(active: Map<number, ActiveTraffic>, now: number): Promise<Set<number>> {
@@ -288,7 +278,7 @@ export class TrafficGuard {
 		// В работу берём только активных пробников: платящих детектор не трогает никогда
 		const isTarget = (id: number): boolean => {
 			const a = active.get(id)
-			return !!a && isTrialUser(a.user.createdAt, a.user.expireAt, this.config.farmTrialMaxDays)
+			return !!a && isTrialUser(a.user.createdAt, a.user.expireAt, this.config.trialMaxDays)
 		}
 		const live = groups
 			.map((g) => ({ group: g, members: g.userIds.filter(isTarget) }))
@@ -312,7 +302,6 @@ export class TrafficGuard {
 		for (const { group, members } of live) {
 			const totalBytes = members.reduce((sum, id) => sum + (active.get(id)?.incrementBytes ?? 0), 0)
 			const overLimit = totalBytes >= this.config.farmGroupLimitBytes
-			const hasNew = members.some((id) => !this.store.isFarmSeen(id))
 			const alertDue = now - (this.store.getFarmAlertAt(group.key) ?? 0) >= FARM_ALERT_EVERY_MS
 
 			if (overLimit && this.config.farmMode === 'block') {
@@ -344,14 +333,12 @@ export class TrafficGuard {
 					this.describeFarm('🛑 <b>Отключил ферму</b>', group, members, totalBytes, active) +
 						(failed.length ? `\n\nНе удалось отключить:\n${failed.join('\n')}` : ''),
 				)
-			} else if ((overLimit && alertDue) || hasNew) {
-				const title = overLimit
-					? '⚠️ <b>Ферма качает больше лимита</b> · режим наблюдения, никого не отключил'
-					: '🕵️ <b>Похоже на ферму</b> · пока просто смотрю'
+			} else if (overLimit && alertDue) {
+				const title = '⚠️ <b>Ферма качает больше лимита</b> · режим наблюдения, никого не отключил'
 				await this.notifier.send(this.describeFarm(title, group, members, totalBytes, active))
 				appendActionLog(this.config.actionsLogPath, {
 					t: new Date().toISOString(),
-					action: overLimit ? 'farm-over-limit' : 'farm-suspect',
+					action: 'farm-over-limit',
 					reason: `группа ${group.key}: ${members.join(',')}`,
 					incrementBytes: totalBytes,
 				})
@@ -360,7 +347,6 @@ export class TrafficGuard {
 			}
 
 			this.store.setFarmAlertAt(group.key, now)
-			for (const id of members) this.store.markFarmSeen(id, now)
 		}
 
 		return disabled
@@ -393,26 +379,16 @@ export class TrafficGuard {
 		)
 	}
 
-	private isCircuitBreakerTripped(candidatesCount: number, scannedActive: number): boolean {
-		if (candidatesCount > this.config.circuitBreakerMaxUsers) return true
-		if (scannedActive === 0) return false
-		const percent = (candidatesCount / scannedActive) * 100
-		return percent > this.config.circuitBreakerMaxPercent
-	}
-
 	private async handleCircuitBreaker(candidates: Candidate[], scannedActive: number): Promise<void> {
-		const percent = scannedActive > 0 ? ((candidates.length / scannedActive) * 100).toFixed(1) : 'н/д'
-
 		logger.error('ПРЕДОХРАНИТЕЛЬ: слишком много кандидатов на отключение за один проход, никого не трогаю', {
 			candidates: candidates.length,
 			scannedActive,
-			percent,
 		})
 
 		appendActionLog(this.config.actionsLogPath, {
 			t: new Date().toISOString(),
 			action: 'circuit-breaker',
-			reason: `${candidates.length} кандидатов из ${scannedActive} активных (${percent}%)`,
+			reason: `${candidates.length} кандидатов из ${scannedActive} активных`,
 		})
 
 		const list = candidates
@@ -423,8 +399,8 @@ export class TrafficGuard {
 
 		await this.notifier.send(
 			'🛑 <b>remnawave-traffic-guard: предохранитель сработал</b>\n\n' +
-				`Под предупреждение или отключение попало <b>${candidates.length}</b> из ${scannedActive} активных пользователей (${percent}%).\n` +
-				`Это больше лимита (абсолютный: ${this.config.circuitBreakerMaxUsers}, процентный: ${this.config.circuitBreakerMaxPercent}%).\n` +
+				`Под предупреждение или отключение попало <b>${candidates.length}</b> из ${scannedActive} активных пользователей.\n` +
+				`Это больше лимита (${this.config.circuitBreakerMaxUsers}).\n` +
 				'Никого не отключаю — похоже, что-то сломалось (сброс счётчиков в панели, баг в правиле, аномальный трафик у всех и т.п.). Проверь вручную.\n\n' +
 				`${list}${more}`,
 		)
@@ -438,7 +414,6 @@ export class TrafficGuard {
 	 * обнуляется.
 	 */
 	private async handleCandidates(candidates: Candidate[], now: number): Promise<void> {
-		const report: string[] = []
 		const failed: { candidate: Candidate; error: string }[] = []
 		const nodeNames = await this.loadNodeNames()
 		const limit = this.config.warningsBeforeBlock
@@ -499,22 +474,10 @@ export class TrafficGuard {
 				strike,
 				...(notifyError && { notifyError }),
 			})
-
-			// Админу пишем только об отключениях: предупреждения остаются в журнале действий
-			if (isBlock) {
-				const delivery = notifyError ? describeNotifyError(notifyError) : '✉️ доставлено'
-				const what =
-					candidate.kind === 'trial-cap'
-						? `пробник, ${formatGb(incrementBytes)} за пробный период (потолок ${formatGb(this.config.trialCapBytes)})`
-						: candidate.kind === 'trial-hour'
-							? `пробник, ${formatGb(incrementBytes)} за ${candidate.windowMinutes} мин — без предупреждений`
-							: `${formatGb(incrementBytes)} за ${candidate.windowMinutes} мин`
-				report.push(`⛔️ Отключил: ${this.describeUser(user)} — ${what} · ${delivery}`)
-			}
 		}
 
 		this.store.persist()
-		await this.sendSummary(report, failed)
+		await this.reportFailures(failed)
 	}
 
 	/** Карточка + текст пользователю в основного бота. Возвращает ошибку или undefined. */
@@ -585,22 +548,11 @@ export class TrafficGuard {
 		}
 	}
 
-	private async sendSummary(report: string[], failed: { candidate: Candidate; error: string }[]): Promise<void> {
-		if (report.length === 0 && failed.length === 0) return
-
-		const lines: string[] = [
-			`🛡 <b>traffic-guard</b> · лимит ${formatGb(this.config.trafficLimitBytes)} / ${this.config.windowMs / 60_000} мин`,
-			'',
-			...report,
-		]
-		if (failed.length > 0) {
-			lines.push('', `Не удалось отключить (${failed.length}):`)
-			for (const f of failed) {
-				lines.push(`• ${this.describeUser(f.candidate.user)} — ${escapeHtml(f.error)}`)
-			}
-		}
-
-		await this.notifier.send(lines.join('\n'))
+	/** Админу пишем, только если отключить не вышло. Сами отключения — в журнале действий. */
+	private async reportFailures(failed: { candidate: Candidate; error: string }[]): Promise<void> {
+		if (failed.length === 0) return
+		const lines = failed.map((f) => `• ${this.describeUser(f.candidate.user)} — ${escapeHtml(f.error)}`)
+		await this.notifier.send(`🛡 <b>traffic-guard</b>\n\nНе удалось отключить (${failed.length}):\n${lines.join('\n')}`)
 	}
 
 	private describeUser(user: RemnawaveUser): string {

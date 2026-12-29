@@ -30,7 +30,7 @@ const main = async (): Promise<void> => {
 		console.log(`\nГруппа ${g.key}: ${g.userIds.length} акк. · ${models} · ${ips}`)
 		for (const id of g.userIds) {
 			const u = active.get(id)
-			const trial = u ? isTrialUser(u.createdAt, u.expireAt, config.farmTrialMaxDays) : false
+			const trial = u ? isTrialUser(u.createdAt, u.expireAt, config.trialMaxDays) : false
 			if (u && trial) targets++
 			const why = [...(g.reasons.get(id) ?? [])].map((r) => FARM_REASON_LABEL[r]).join('+')
 			const state = u ? (trial ? 'АКТИВНЫЙ ПРОБНИК — в работу' : 'активный, НЕ пробник — не трогаю') : 'не активный'
