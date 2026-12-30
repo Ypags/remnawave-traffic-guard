@@ -8,7 +8,7 @@ import { dirname } from 'node:path'
  */
 export interface ActionLogEntry {
 	t: string // ISO-время
-	action: 'warning' | 'disable' | 'enable' | 'circuit-breaker' | 'farm-disable' | 'farm-over-limit' | 'trial-cap-disable' | 'trial-hour-disable'
+	action: 'warning' | 'disable' | 'enable' | 'circuit-breaker' | 'farm-disable' | 'farm-over-limit' | 'trial-cap-disable' | 'free-week-cap-disable' | 'trial-hour-disable'
 	userId?: number
 	username?: string
 	telegramId?: number | null

@@ -1,6 +1,7 @@
 import { appendActionLog } from './actionsLog.js'
 import type { Config } from './config.js'
 import { renderCard, type CardLevel } from './card.js'
+import { loadFreeUsers } from './freeWeek.js'
 import { hourLimitBytes } from './hourLimit.js'
 import { logger } from './logger.js'
 import { FARM_REASON_LABEL, findSuspects, groupSuspects, isTrialUser, type SuspectGroup } from './farmDetector.js'
@@ -58,8 +59,8 @@ interface Candidate {
 	windowMinutes: number
 	/** Последняя точка: с неё начинаем новый час после предупреждения. */
 	latestBytes: number
-	/** ladder — обычная лестница предупреждений; trial-* — правило пробников (отключение сразу). */
-	kind: 'ladder' | TrialAction
+	/** ladder — обычная лестница предупреждений; trial-* и free-week-cap — бесплатный доступ (отключение сразу). */
+	kind: 'ladder' | TrialAction | 'free-week-cap'
 }
 
 /** Результат расчёта прироста трафика пользователя за окно. */
@@ -155,6 +156,7 @@ export class TrafficGuard {
 		const now = Date.now()
 		const candidates: Candidate[] = []
 		const activeTraffic = new Map<number, ActiveTraffic>()
+		const freeUsers = loadFreeUsers(this.config.freeUsersPath, now)
 		let scannedActive = 0
 		let scannedTotal = 0
 
@@ -210,6 +212,21 @@ export class TrafficGuard {
 						continue
 					}
 
+					// Бесплатная неделя у старого аккаунта: тот же потолок, что у пробника
+					if (this.config.trialCapBytes > 0 && freeUsers.has(user.id)) {
+						const used = this.store.freeWeekUsed(user.id, { t: now, b: bytes })
+						if (used !== null && used >= this.config.trialCapBytes) {
+							candidates.push({
+								user,
+								incrementBytes: used,
+								windowMinutes: recentMinutes(this.store, user.id),
+								latestBytes: bytes,
+								kind: 'free-week-cap',
+							})
+							continue
+						}
+					}
+
 					if (growth.kind === 'insufficient-history') continue
 
 					if (growth.incrementBytes >= hourLimitBytes(user.hwidDeviceLimit, this.config)) {
@@ -238,6 +255,7 @@ export class TrafficGuard {
 		this.store.pruneOldStrikes(this.config.strikeResetMs, now)
 		this.store.pruneFarm(FARM_MEMORY_MS, now)
 		this.store.pruneTrialBlocked(TRIAL_BLOCKED_MEMORY_MS, now)
+		this.store.pruneFreeWeek(TRIAL_BLOCKED_MEMORY_MS, now)
 		this.store.persist()
 
 		logger.info('Прогон завершён', {
@@ -245,6 +263,7 @@ export class TrafficGuard {
 			scannedTotal,
 			scannedActive,
 			candidates: ladder.length,
+			freeWeekUsers: freeUsers.size,
 			trialCandidates: ladder.filter((c) => c.kind !== 'ladder').length,
 			farmDisabled: farmDisabled.size,
 		})
@@ -443,7 +462,8 @@ export class TrafficGuard {
 				// После ручного включения поддержкой человек начинает с чистого листа
 				this.store.clearStrike(user.id)
 				// Пробник, которого поддержка включит обратно, правило пробников больше не трогает
-				if (isTrial) this.store.markTrialBlocked(user.id, now)
+				if (candidate.kind === 'free-week-cap') this.store.markFreeWeekBlocked(user.id)
+				else if (isTrial) this.store.markTrialBlocked(user.id, now)
 			} else {
 				this.store.setStrike(user.id, { count: strike, firstAt, lastAt: now })
 			}
@@ -467,7 +487,7 @@ export class TrafficGuard {
 
 			appendActionLog(this.config.actionsLogPath, {
 				t: new Date().toISOString(),
-				action: candidate.kind === 'trial-cap' ? 'trial-cap-disable' : candidate.kind === 'trial-hour' ? 'trial-hour-disable' : isBlock ? 'disable' : 'warning',
+				action: candidate.kind === 'free-week-cap' ? 'free-week-cap-disable' : candidate.kind === 'trial-cap' ? 'trial-cap-disable' : candidate.kind === 'trial-hour' ? 'trial-hour-disable' : isBlock ? 'disable' : 'warning',
 				userId: user.id,
 				username: user.username,
 				telegramId: user.telegramId,
@@ -496,7 +516,8 @@ export class TrafficGuard {
 			const nodeUuid = user.userTraffic.lastConnectedNodeUuid
 			const server = (nodeUuid && nodeNames.get(nodeUuid)) || '—'
 			const devices = await this.loadDevices(user.id)
-			const isCap = candidate.kind === 'trial-cap'
+			const isFreeWeek = candidate.kind === 'free-week-cap'
+			const isCap = candidate.kind === 'trial-cap' || isFreeWeek
 			const trial = candidate.kind === 'ladder' ? undefined : candidate.kind
 			const common = {
 				level,
@@ -515,10 +536,10 @@ export class TrafficGuard {
 				server,
 				devices,
 				at: new Date(),
-				...(trial && { badge: 'Пробный период' }),
+				...(trial && { badge: isFreeWeek ? 'Бесплатная неделя' : 'Пробный период' }),
 				...(isCap && {
-					subtitle: 'скачано через VPN за пробный период',
-					limitLabel: `лимит пробника ${Math.round(this.config.trialCapBytes / 1024 ** 3)} ГБ`,
+					subtitle: `скачано через VPN за ${isFreeWeek ? 'бесплатную неделю' : 'пробный период'}`,
+					limitLabel: `${isFreeWeek ? 'лимит недели' : 'лимит пробника'} ${Math.round(this.config.trialCapBytes / 1024 ** 3)} ГБ`,
 				}),
 			})
 			const caption = buildUserCaption({ ...common, strikeResetDays: this.config.strikeResetDays, resetAt, trial })

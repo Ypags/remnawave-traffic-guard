@@ -1,7 +1,7 @@
 // Лестница платящих: ступень в час; админу — только аварии. Запуск: npm test
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TrafficGuard } from '../dist/trafficGuard.js'
@@ -14,13 +14,15 @@ const HOUR = 60 * 60_000
 const START = Date.parse('2027-01-10T00:00:00Z')
 
 /** Прогоняет часы работы с поддельной панелью. rate(userId, час) → ГБ в час. */
-const simulate = async ({ users, hours, rate, devices = [], disableFails = false }) => {
+const simulate = async ({ users, hours, rate, devices = [], disableFails = false, freeUsers, freeListAge = 0, support }) => {
 	const dir = mkdtempSync(join(tmpdir(), 'tg-test-'))
 	process.env.REMNAWAVE_URL = 'http://panel.invalid'
 	process.env.REMNAWAVE_API_TOKEN = 'test'
 	delete process.env.TELEGRAM_BOT_TOKEN
 	process.env.STATE_FILE_PATH = join(dir, 'state.json')
 	process.env.ACTIONS_LOG_PATH = join(dir, 'actions.jsonl')
+	if (freeUsers) process.env.FREE_USERS_FILE = join(dir, 'free.json')
+	else delete process.env.FREE_USERS_FILE
 	const guard = new TrafficGuard(loadConfig())
 	const list = users.map((u) => ({ status: 'ACTIVE', username: String(u.id), telegramId: u.id, userTraffic: { lifetimeUsedTrafficBytes: 0 }, ...u }))
 	const events = []
@@ -48,7 +50,9 @@ const simulate = async ({ users, hours, rate, devices = [], disableFails = false
 	try {
 		Date.now = () => now
 		for (let i = 0; i <= (hours * HOUR) / STEP; i++) {
+			if (freeUsers) writeFileSync(process.env.FREE_USERS_FILE, JSON.stringify({ updatedAt: new Date(now - freeListAge).toISOString(), userIds: freeUsers }))
 			await guard.runCycle()
+			if (support) for (const u of list) if (u.status === 'DISABLED' && !u.returned) Object.assign(u, { status: 'ACTIVE', returned: true })
 			now += STEP
 			for (const u of list) if (u.status === 'ACTIVE') u.userTraffic.lifetimeUsedTrafficBytes += (rate(u.id, (now - START) / HOUR) * GB) / 12
 		}
@@ -133,4 +137,32 @@ test('пробнику число устройств лимит не подни�
 	const { events } = await simulate({ users: [{ ...trial(1), hwidDeviceLimit: 10 }], hours: 1.2, rate: () => 60 })
 	assert.ok(events.some((e) => e.what === 'disable'))
 	assert.match(events.find((e) => e.what === 'msg').caption, /50 ГБ в час/)
+})
+
+const old = (id, lifetime = 0) => ({ id, createdAt: '2026-06-13T00:00:00Z', expireAt: '2027-01-15T00:00:00Z', userTraffic: { lifetimeUsedTrafficBytes: lifetime * GB } })
+
+test('бесплатная неделя: 45 ГБ/ч под часовым лимитом — отключение на 150 ГБ, прошлый трафик не в счёт', async () => {
+	process.env.TRIAL_CAP_GB = '150'
+	try {
+		const { events, admin, actions } = await simulate({ users: [old(1, 60), old(2, 500)], freeUsers: [1], hours: 6, rate: () => 45 })
+		assert.deepEqual(actions.map((a) => [a.userId, a.action]), [[1, 'free-week-cap-disable']], 'второй не в списке — его не трогаем')
+		const off = events.find((e) => e.what === 'disable')
+		assert.ok(off.h >= 3.3 && off.h < 3.5, `отключён через ${off.h} ч`)
+		assert.match(events.find((e) => e.what === 'msg').caption, /За бесплатную неделю.*150 ГБ/)
+		assert.deepEqual(admin, [])
+	} finally {
+		delete process.env.TRIAL_CAP_GB
+	}
+})
+
+test('бесплатная неделя: обычный человек не задет; устаревший список — потолок молчит', async () => {
+	const calm = await simulate({ users: [old(1)], freeUsers: [1], hours: 24, rate: () => 2 })
+	assert.deepEqual(calm.actions, [])
+	const stale = await simulate({ users: [old(1)], freeUsers: [1], freeListAge: 2 * HOUR, hours: 5, rate: () => 45 })
+	assert.deepEqual(stale.actions, [])
+})
+
+test('бесплатная неделя: поддержка включила обратно — потолок больше не трогает', async () => {
+	const { actions } = await simulate({ users: [old(1)], freeUsers: [1], hours: 8, rate: () => 45, support: true })
+	assert.deepEqual(actions.map((a) => a.action), ['free-week-cap-disable'])
 })

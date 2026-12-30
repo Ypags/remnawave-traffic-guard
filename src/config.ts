@@ -86,6 +86,9 @@ export interface Config {
 	/** Пробник превысил часовой лимит — отключать сразу, без предупреждений. */
 	trialInstantBlock: boolean
 
+	/** Файл со списком тех, кто на бесплатной неделе (см. freeWeek.ts); нет — правило выключено. */
+	freeUsersPath?: string
+
 	/** Куда сохранять историю окна (переживает рестарт). */
 	stateFilePath: string
 	/** Куда писать аудит-лог действий (JSON Lines). */
@@ -131,6 +134,8 @@ export const loadConfig = (): Config => {
 		trialMaxDays: envNumber('TRIAL_MAX_DAYS', 10),
 		trialCapBytes: envNumber('TRIAL_CAP_GB', 100) * 1024 * 1024 * 1024,
 		trialInstantBlock: envNumber('TRIAL_INSTANT_BLOCK', 1) !== 0,
+
+		freeUsersPath: process.env.FREE_USERS_FILE || undefined,
 
 		stateFilePath: optionalEnv('STATE_FILE_PATH', './data/state.json'),
 		actionsLogPath: optionalEnv('ACTIONS_LOG_PATH', './data/actions.jsonl'),

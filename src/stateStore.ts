@@ -25,6 +25,8 @@ interface StateFileV1 {
 	farm?: { alerts: Record<string, number> }
 	/** Пробники, отключённые правилом пробников: id → когда. Снова активен — значит, включила поддержка. */
 	trialBlocked?: Record<string, number>
+	/** Бесплатная неделя: счётчик трафика на её начало; blocked — уже отключали по потолку. */
+	freeWeek?: Record<string, { since: number; base: number; blocked?: boolean }>
 }
 
 const EMPTY_STATE: StateFileV1 = { version: 1, users: {} }
@@ -121,6 +123,29 @@ export class StateStore {
 	pruneTrialBlocked(maxAgeMs: number, now: number): void {
 		for (const [key, at] of Object.entries(this.state.trialBlocked ?? {})) {
 			if (now - at > maxAgeMs) delete this.state.trialBlocked![key]
+		}
+	}
+
+	/**
+	 * Сколько скачано за бесплатную неделю. Первая встреча — начало отсчёта.
+	 * null — потолок уже срабатывал, а человек снова активен: его включила поддержка.
+	 */
+	freeWeekUsed(userId: number, sample: Sample): number | null {
+		this.state.freeWeek ??= {}
+		const entry = (this.state.freeWeek[String(userId)] ??= { since: sample.t, base: sample.b })
+		if (entry.blocked) return null
+		if (sample.b < entry.base) entry.base = sample.b // счётчик в панели сбросили
+		return sample.b - entry.base
+	}
+
+	markFreeWeekBlocked(userId: number): void {
+		const entry = this.state.freeWeek?.[String(userId)]
+		if (entry) entry.blocked = true
+	}
+
+	pruneFreeWeek(maxAgeMs: number, now: number): void {
+		for (const [key, entry] of Object.entries(this.state.freeWeek ?? {})) {
+			if (now - entry.since > maxAgeMs) delete this.state.freeWeek![key]
 		}
 	}
 
